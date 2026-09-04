@@ -1,0 +1,7 @@
+.build/
+build/
+.DS_Store
+
+# shipit.sh commit-message files (working + archived); never committed.
+Scripts/.commit-body.txt
+Scripts/.commit-body.*.txt
