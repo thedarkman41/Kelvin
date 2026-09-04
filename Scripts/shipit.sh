@@ -106,7 +106,9 @@ acquire_relaunch_lock() {
     done
     HOLD_LOCK=1; echo "$$" > "$LOCKDIR/pid"
 }
-trap 'release_relaunch_lock' EXIT INT TERM
+# Preserve the real exit status through the cleanup trap (bash 3.2 otherwise
+# reports 0 after a `set -u` failure has already killed the script).
+trap 'rc=$?; release_relaunch_lock; exit "$rc"' EXIT INT TERM
 
 plist_get() { /usr/libexec/PlistBuddy -c "Print :$1" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "?"; }
 
@@ -282,13 +284,14 @@ if ! git remote get-url origin >/dev/null 2>&1; then
     echo; echo "No 'origin' remote — nothing pushed."; exit 0
 fi
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-PUSH_ARGS=()
-git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1 || PUSH_ARGS+=(-u)   # first push sets the upstream
+# A plain string, not an array: macOS bash 3.2 with `set -u` rejects "${empty[@]}".
+SET_UPSTREAM=""
+git rev-parse --abbrev-ref '@{upstream}' >/dev/null 2>&1 || SET_UPSTREAM="-u"   # first push sets the upstream
 echo
 if [ -x "$(dirname "$REPO_DIR")/gh-push.sh" ]; then
     echo "Pushing with ../gh-push.sh (token via GIT_ASKPASS)…"
-    "$(dirname "$REPO_DIR")/gh-push.sh" "${PUSH_ARGS[@]}" origin "$BRANCH"
+    "$(dirname "$REPO_DIR")/gh-push.sh" $SET_UPSTREAM origin "$BRANCH"
 else
     echo "Pushing with git push…"
-    git push "${PUSH_ARGS[@]}" origin "$BRANCH"
+    git push $SET_UPSTREAM origin "$BRANCH"
 fi
