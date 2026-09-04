@@ -207,6 +207,7 @@ final class ChurnWatchdog {
     private let launchedAt = Date()
     private var started = false
     private var timer: Timer?
+    private var termSource: DispatchSourceSignal?
     private var mainThread: thread_t = 0
     private var runLoopObserver: CFRunLoopObserver?
     private let turns = TurnCounter()
@@ -265,6 +266,19 @@ final class ChurnWatchdog {
                                                object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.logExit() }
         }
+
+        // SIGTERM (shipit.sh, launchctl kill, pkill) would otherwise end the
+        // process without AppKit's terminate path — no willTerminate, so no
+        // clean-exit line, caffeinate left to its -w timeout, and the sentinel
+        // left behind to be misread as a crash. Route it through NSApp.terminate.
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler {
+            DiagLog.log("SIGTERM received: terminating cleanly")
+            NSApp.terminate(nil)
+        }
+        source.resume()
+        termSource = source
     }
 
     // MARK: sampling

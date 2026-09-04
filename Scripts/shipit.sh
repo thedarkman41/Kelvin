@@ -25,11 +25,12 @@
 # defaulted. The body file is archived after a successful commit so the next
 # run can't silently reuse it.
 #
-# Relaunch: through the launch agent when it is loaded
-# (launchctl kickstart -k gui/$UID/com.darkstar.Kelvin), otherwise pkill +
-# open. Proven by the "launch:" line the new process writes to
-# ~/Library/Logs/Kelvin/kelvin.log. Only Kelvin itself is restarted — never
-# a shared daemon.
+# Relaunch: SIGTERM first (Kelvin quits cleanly on it: caffeinate stopped,
+# clean-exit line logged, sentinel removed), then through the launch agent
+# when it is loaded (launchctl kickstart gui/$UID/com.darkstar.Kelvin),
+# otherwise open. A process that ignores SIGTERM for 8 s is killed. Proven by
+# the "launch:" line the new process writes to ~/Library/Logs/Kelvin/kelvin.log.
+# Only Kelvin itself is restarted — never a shared daemon.
 #
 # Push: via the shared ../gh-push.sh (PAT through GIT_ASKPASS; the token never
 # touches .git/config), else a plain `git push`.
@@ -126,6 +127,20 @@ relaunch_app() {
     local before=0
     [ -f "$DIAG_LOG" ] && before="$(wc -l < "$DIAG_LOG" | tr -d ' ')"
 
+    # Ask the running copy to quit (SIGTERM → NSApp.terminate → clean exit
+    # line + caffeinate stopped), and only kill one that will not go.
+    local old_pid
+    old_pid="$(pgrep -x Kelvin | head -1 || true)"
+    if [ -n "$old_pid" ]; then
+        kill -TERM "$old_pid" 2>/dev/null || true
+        for _ in $(seq 1 40); do kill -0 "$old_pid" 2>/dev/null || break; sleep 0.2; done
+        if kill -0 "$old_pid" 2>/dev/null; then
+            echo "warning: pid $old_pid ignored SIGTERM for 8 s; killing it." >&2
+            kill -KILL "$old_pid" 2>/dev/null || true
+            for _ in $(seq 1 25); do kill -0 "$old_pid" 2>/dev/null || break; sleep 0.2; done
+        fi
+    fi
+
     if launchctl print "$AGENT" >/dev/null 2>&1; then
         # The agent decides which bundle runs; say so if it is not this build.
         local program
@@ -134,12 +149,10 @@ relaunch_app() {
             echo "warning: the launch agent runs $program, not the bundle just built;" >&2
             echo "         re-run Scripts/install-agent.sh if that is stale." >&2
         fi
-        echo "launchctl kickstart -k $AGENT"
-        launchctl kickstart -k "$AGENT"
+        echo "launchctl kickstart $AGENT"
+        launchctl kickstart "$AGENT"
     else
-        echo "No launch agent loaded; pkill + open."
-        pkill -x Kelvin 2>/dev/null || true
-        for _ in $(seq 1 25); do pgrep -x Kelvin >/dev/null || break; sleep 0.2; done
+        echo "No launch agent loaded; open $APP_BUNDLE."
         open "$APP_BUNDLE"
     fi
 

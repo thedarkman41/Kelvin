@@ -23,8 +23,12 @@ if [ "${SKIP_SECRET_SCAN:-0}" = "1" ]; then
     exit 0
 fi
 
+# Before the first commit there is no HEAD; diff against the empty tree so a
+# brand-new repo scans exactly like any other.
+BASE="$(git rev-parse --verify -q HEAD 2>/dev/null || git hash-object -t tree /dev/null)"
+
 if [ "${1:-}" = "--worktree" ]; then
-    ADDED="$(git diff HEAD --unified=0 --output-indicator-new=@ \
+    ADDED="$(git diff "$BASE" --unified=0 --output-indicator-new=@ \
              | grep '^@' | grep -v '^@@' || true)"
     while IFS= read -r f; do
         [ -f "$f" ] && ADDED="$ADDED
