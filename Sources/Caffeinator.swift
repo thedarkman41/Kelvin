@@ -45,15 +45,29 @@ final class Caffeinator: ObservableObject {
     @Published var deactivateOnManualSleep = false { didSet { save() } }
     @Published var keepAppsActive = false { didSet { save() } }
 
-    private var task: Process?
+    private let assertion = SleepAssertion()
     private var ticker: Timer?
 
     /// -u without -t is a five second assertion; a week is our stand-in for
-    /// "indefinite" in that case, and it is renewed whenever the app restarts.
+    /// "indefinite" in that case. The week is a safety cap only — the assertion
+    /// is renewed on a background timer long before it, so it never expires in
+    /// place (a wedged main thread must not be able to let the Mac fall asleep).
     private let indefiniteWithUserActive: TimeInterval = 7 * 24 * 3600
+
+    /// How often the background timer relaunches an "indefinite" -u assertion.
+    /// Far below the weekly cap, so drift or a paused timer still has days of
+    /// slack, and cheap enough to run forever (a new caffeinate every 6 h).
+    private let renewInterval: TimeInterval = 6 * 3600
 
     init() {
         load()
+        // The assertion's own child can end without us asking — a crash, a kill,
+        // or the weekly -t cap slipping past the renew. That fires here (off the
+        // main thread, hopped back on) so the UI reflects it and an indefinite
+        // session comes straight back up.
+        assertion.onUnexpectedExit = { [weak self] in
+            Task { @MainActor in self?.assertionExited() }
+        }
         ChurnWatchdog.shared.addContext { [weak self] in
             guard let self else { return "caffeinator: gone" }
             return "caffeinator: active=\(self.active) remaining=\(self.remaining.map { Fmt.duration($0) } ?? "-") "
@@ -82,21 +96,15 @@ final class Caffeinator: ObservableObject {
 
     func start() {
         stop()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        process.arguments = arguments()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] _ in
-            Task { @MainActor in self?.childExited() }
-        }
-        do {
-            try process.run()
-        } catch {
-            NSLog("Kelvin: caffeinate failed to launch: \(error)")
+        // Only the indefinite + -u case carries a finite -t (the weekly cap) that
+        // has to be outrun; everything else either has the user's own timeout or
+        // no timeout at all, so it needs no background renew.
+        let renewEvery: TimeInterval? = (duration == .indefinite && keepAppsActive) ? renewInterval : nil
+        assertion.arm(args: arguments(), renewEvery: renewEvery)
+        guard assertion.isArmed else {
+            NSLog("Kelvin: caffeinate failed to launch")
             return
         }
-        task = process
         active = true
         MenuBarState.shared.set(caffeinated: true)
         endsAt = duration.seconds.map { Date().addingTimeInterval($0) }
@@ -104,11 +112,7 @@ final class Caffeinator: ObservableObject {
     }
 
     func stop() {
-        if let task, task.isRunning {
-            task.terminationHandler = nil
-            task.terminate()
-        }
-        task = nil
+        assertion.disarm()
         active = false
         MenuBarState.shared.set(caffeinated: false)
         endsAt = nil
@@ -135,11 +139,24 @@ final class Caffeinator: ObservableObject {
     }
 
     private func childExited() {
-        task = nil
         active = false
         MenuBarState.shared.set(caffeinated: false)
         endsAt = nil
         remaining = nil
+    }
+
+    /// The caffeinate child ended on its own. A finite duration running out is
+    /// expected — go quiet. An indefinite session must not end this way (the
+    /// background renew keeps it alive), so if it does it's a crash or kill:
+    /// bring it back immediately rather than leave the Mac free to sleep.
+    private func assertionExited() {
+        guard active else { return }
+        if duration == .indefinite {
+            DiagLog.warn("caffeinate: assertion exited unexpectedly — re-arming")
+            start()
+        } else {
+            childExited()
+        }
     }
 
     /// Only publish when something actually changed — an unconditional
@@ -186,6 +203,109 @@ final class Caffeinator: ObservableObject {
         activateAtLaunch = settings.activateAtLaunch
         deactivateOnManualSleep = settings.deactivateOnManualSleep
         keepAppsActive = settings.keepAppsActive
+    }
+}
+
+// MARK: - the OS assertion
+
+/// The real sleep assertion: a caffeinate(8) child whose lifetime *is* the
+/// assertion. It lives outside the @MainActor so its renewal never waits on the
+/// main thread — a layout storm that pegs main at 100% must not be able to let
+/// a keep-awake lapse. When `renewEvery` is set (the indefinite -u case, whose
+/// caffeinate carries a weekly -t cap), a background dispatch timer relaunches
+/// the child that often: a fresh caffeinate is started *before* the old one is
+/// retired, so the underlying assertion is continuous across the swap and the
+/// cap is never reached. All state is guarded by one lock; the class is safe to
+/// drive from the main actor and the timer queue at once.
+final class SleepAssertion {
+    private let lock = NSLock()
+    private var child: Process?
+    private var args: [String] = []
+    private var renewEvery: TimeInterval?
+    private var timer: DispatchSourceTimer?
+    private let queue = DispatchQueue(label: "com.darkstar.Kelvin.caffeine", qos: .utility)
+
+    /// Called (on an arbitrary thread) when the child ends without a disarm or
+    /// a renew asking it to — a crash, an external kill, or the -t cap slipping
+    /// past the renew. Never called for a swap the timer itself performs.
+    var onUnexpectedExit: (() -> Void)?
+
+    /// Bring the assertion up with `args`, replacing any current one. With
+    /// `renewEvery` set, schedule the background relaunch.
+    func arm(args: [String], renewEvery: TimeInterval?) {
+        lock.lock()
+        timer?.cancel(); timer = nil
+        retire(&child)
+        self.args = args
+        self.renewEvery = renewEvery
+        spawnLocked()
+        if child != nil { scheduleLocked() }   // no renew timer if it never came up
+        lock.unlock()
+    }
+
+    func disarm() {
+        lock.lock()
+        timer?.cancel(); timer = nil
+        renewEvery = nil
+        retire(&child)
+        lock.unlock()
+    }
+
+    var isArmed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return child?.isRunning == true
+    }
+
+    /// Spawn a caffeinate child from `args` and store it. Caller holds the lock.
+    private func spawnLocked() {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        p.terminationHandler = { [weak self] proc in
+            guard let self else { return }
+            self.lock.lock()
+            let current = (self.child === proc)   // false once a renew/disarm moved on
+            self.lock.unlock()
+            if current { self.onUnexpectedExit?() }
+        }
+        do {
+            try p.run()
+            child = p
+        } catch {
+            NSLog("Kelvin: caffeinate failed to launch: \(error)")
+        }
+    }
+
+    /// Terminate a child without tripping its unexpected-exit callback. Caller
+    /// holds the lock.
+    private func retire(_ proc: inout Process?) {
+        if let proc, proc.isRunning {
+            proc.terminationHandler = nil
+            proc.terminate()
+        }
+        proc = nil
+    }
+
+    /// (Re)create the background renew timer. Caller holds the lock.
+    private func scheduleLocked() {
+        guard let every = renewEvery else { return }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + every, repeating: every, leeway: .seconds(60))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            DiagLog.log("caffeinate: renewing indefinite assertion")
+            self.lock.lock()
+            let previous = self.child
+            self.child = nil
+            self.spawnLocked()
+            var old = previous
+            self.retire(&old)
+            self.lock.unlock()
+        }
+        timer = t
+        t.resume()
     }
 }
 
