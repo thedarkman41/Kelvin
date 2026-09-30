@@ -167,7 +167,10 @@ struct PopoverView: View {
                 }
                 .padding(.vertical, 8)
             }
-            .frame(height: listHeight)
+            // Fills whatever height the fixed popover leaves after the fans,
+            // headers and footer, so the sensor list scrolls within a window
+            // whose overall size never has to be inferred from its contents.
+            .frame(maxHeight: .infinity)
 
             Divider()
             HStack {
@@ -183,20 +186,23 @@ struct PopoverView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
         }
-        .frame(width: 300)
+        // A fixed width AND height. MenuBarExtra(.window) sizes its window to
+        // fit the content, which means AppKit runs a content fitting-size pass
+        // (updateConstraintsIfNeeded → SwiftUI updateViewConstraints) on the
+        // popover window every display cycle — even while it is closed. On
+        // macOS 26 that pass over this tree (a ScrollView plus width-dependent
+        // text) fails to converge and recurses forever: the main thread pegs at
+        // 100% inside CA::Transaction::commit and never turns the run loop again
+        // (footprint ~1 GB, machine-wide sluggishness). Pinning the height too
+        // gives the window an explicit size, so there is no fitting-size pass to
+        // recurse in — the inner ScrollView above absorbs the slack. 700 matches
+        // the height the popover settled at when it was still content-sized.
+        .frame(width: 300, height: 700)
     }
 
     private func fanSubtitle(_ fan: FanReading) -> String {
         let rpm = "\(Int(fan.rpm)) RPM"
         return monitor.control(for: fan.index).isCustom ? rpm + " · custom" : rpm
-    }
-
-    /// A ScrollView has no intrinsic height inside a MenuBarExtra window — it
-    /// collapses to zero unless it is given one. Measure the rows instead.
-    private var listHeight: CGFloat {
-        let rows = CGFloat(monitor.readings.count) * 20
-        let rules = CGFloat(max(groups.count - 1, 0)) * 15
-        return min(rows + rules + 16, 460)
     }
 
     /// Readings split into the visual groups the popover separates with rules.
